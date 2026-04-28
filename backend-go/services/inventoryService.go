@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -15,20 +14,37 @@ import (
 	"ecommerce-backend-go/models"
 )
 
+const (
+	DefaultLockTimeout     = 300 * time.Second
+	MaxLockRetryAttempts   = 3
+	LockRetryDelay         = 100 * time.Millisecond
+	MaxConcurrentLocks     = 1000
+)
+
+var (
+	ErrInsufficientInventory = errors.New("insufficient available inventory")
+	ErrInventoryNotFound     = errors.New("inventory not found")
+	ErrActiveLockNotFound    = errors.New("active lock not found")
+	ErrOptimisticLockFailed  = errors.New("optimistic lock failed, please retry")
+	ErrNegativeInventory     = errors.New("inventory cannot be negative")
+	ErrLockExpired           = errors.New("lock has expired")
+)
+
 type InventoryService struct {
-	db          *gorm.DB
-	redisClient *redis.Client
-	logger      *zap.Logger
-	config      *config.Config
-	mu          sync.RWMutex
+	db              *gorm.DB
+	redisClient     *redis.Client
+	logger          *zap.Logger
+	config          *config.Config
+	distributedLock *DistributedLock
 }
 
 func NewInventoryService(db *gorm.DB, redisClient *redis.Client, logger *zap.Logger, cfg *config.Config) *InventoryService {
 	return &InventoryService{
-		db:          db,
-		redisClient: redisClient,
-		logger:      logger,
-		config:      cfg,
+		db:              db,
+		redisClient:     redisClient,
+		logger:          logger,
+		config:          cfg,
+		distributedLock: NewDistributedLock(redisClient, logger),
 	}
 }
 
@@ -75,7 +91,7 @@ func (s *InventoryService) GetInventoryByID(id string) (*models.Inventory, error
 	var inventory models.Inventory
 	if err := s.db.First(&inventory, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errors.New("inventory not found")
+			return nil, ErrInventoryNotFound
 		}
 		return nil, err
 	}
@@ -83,188 +99,443 @@ func (s *InventoryService) GetInventoryByID(id string) (*models.Inventory, error
 }
 
 func (s *InventoryService) LockInventory(req models.LockInventoryRequest) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	ctx := context.Background()
 
-	lockKey := fmt.Sprintf("inventory:lock:%s:%s", req.ProductID, req.WarehouseID)
-	lockValue := fmt.Sprintf("%s:%d", req.OrderID, time.Now().UnixNano())
+	if req.Quantity <= 0 {
+		return "", errors.New("quantity must be greater than 0")
+	}
 
-	ok, err := s.redisClient.SetNX(ctx, lockKey, lockValue, time.Second*time.Duration(s.config.Inventory.LockTimeout)).Result()
+	lockKey := GenerateInventoryLockKey(req.ProductID, req.WarehouseID)
+	lockTimeout := time.Duration(s.config.Inventory.LockTimeout) * time.Second
+
+	lock, err := s.distributedLock.TryAcquire(
+		ctx,
+		lockKey,
+		lockTimeout,
+		MaxLockRetryAttempts,
+		LockRetryDelay,
+	)
 	if err != nil {
-		s.logger.Error("Failed to acquire Redis lock", zap.Error(err))
-		return "", err
+		s.logger.Warn("Failed to acquire distributed lock for inventory",
+			zap.String("productId", req.ProductID),
+			zap.String("warehouseId", req.WarehouseID),
+			zap.Error(err),
+		)
+		return "", errors.New("inventory is currently locked by another request, please retry")
 	}
-	if !ok {
-		return "", errors.New("inventory is currently locked by another request")
-	}
+	defer s.distributedLock.Release(ctx, lock)
 
-	defer func() {
-		if err != nil {
-			s.redisClient.Del(ctx, lockKey)
+	var lockID string
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var inventory models.Inventory
+		
+		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+			First(&inventory, "product_id = ? AND warehouse_id = ?", req.ProductID, req.WarehouseID).
+			Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrInventoryNotFound
+			}
+			return err
 		}
-	}()
 
-	var inventory models.Inventory
-	if err := s.db.First(&inventory, "product_id = ? AND warehouse_id = ?", req.ProductID, req.WarehouseID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", errors.New("inventory not found")
+		if inventory.AvailableQuantity < req.Quantity {
+			s.logger.Warn("Insufficient available inventory",
+				zap.String("productId", req.ProductID),
+				zap.String("warehouseId", req.WarehouseID),
+				zap.Int("available", inventory.AvailableQuantity),
+				zap.Int("requested", req.Quantity),
+			)
+			return ErrInsufficientInventory
 		}
-		return "", err
-	}
 
-	if inventory.AvailableQuantity < req.Quantity {
-		return "", errors.New("insufficient available inventory")
-	}
+		if inventory.AvailableQuantity-req.Quantity < 0 {
+			return ErrNegativeInventory
+		}
 
-	lock := models.InventoryLock{
-		OrderID:     req.OrderID,
-		ProductID:   req.ProductID,
-		WarehouseID: req.WarehouseID,
-		SKU:         inventory.SKU,
-		Quantity:    req.Quantity,
-		Status:      models.LockStatusLocked,
-		ExpireTime:  time.Now().Add(time.Second * time.Duration(s.config.Inventory.LockTimeout)),
-	}
+		inventoryLock := models.InventoryLock{
+			OrderID:     req.OrderID,
+			ProductID:   req.ProductID,
+			WarehouseID: req.WarehouseID,
+			SKU:         inventory.SKU,
+			Quantity:    req.Quantity,
+			Status:      models.LockStatusLocked,
+			ExpireTime:  time.Now().Add(lockTimeout),
+		}
 
-	tx := s.db.Begin()
-	if tx.Error != nil {
-		return "", tx.Error
-	}
+		if err := tx.Create(&inventoryLock).Error; err != nil {
+			s.logger.Error("Failed to create inventory lock record", zap.Error(err))
+			return err
+		}
 
-	if err := tx.Create(&lock).Error; err != nil {
-		tx.Rollback()
-		return "", err
-	}
+		result := tx.Model(&inventory).
+			Where("version = ?", inventory.Version).
+			Updates(map[string]interface{}{
+				"available_quantity": gorm.Expr("available_quantity - ?", req.Quantity),
+				"locked_quantity":    gorm.Expr("locked_quantity + ?", req.Quantity),
+				"last_updated":       time.Now(),
+				"version":            gorm.Expr("version + 1"),
+			})
 
-	result := tx.Model(&inventory).Updates(map[string]interface{}{
-		"available_quantity": gorm.Expr("available_quantity - ?", req.Quantity),
-		"locked_quantity":    gorm.Expr("locked_quantity + ?", req.Quantity),
-		"last_updated":       time.Now(),
+		if result.Error != nil {
+			s.logger.Error("Failed to update inventory quantities", zap.Error(err))
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			s.logger.Warn("Optimistic lock failed during inventory lock",
+				zap.String("productId", req.ProductID),
+				zap.String("warehouseId", req.WarehouseID),
+			)
+			return ErrOptimisticLockFailed
+		}
+
+		if err := s.recordInventoryChange(tx, &inventory, "LOCK", req.Quantity, req.OrderID); err != nil {
+			s.logger.Error("Failed to record inventory change", zap.Error(err))
+		}
+
+		lockID = inventoryLock.ID
+		return nil
 	})
-	if result.Error != nil {
-		tx.Rollback()
-		return "", result.Error
-	}
 
-	if err := tx.Commit().Error; err != nil {
+	if err != nil {
+		if errors.Is(err, ErrOptimisticLockFailed) {
+			s.logger.Warn("Optimistic lock failed, suggesting retry", zap.Error(err))
+			return "", errors.New("concurrent update conflict, please retry")
+		}
 		return "", err
 	}
 
 	s.logger.Info("Inventory locked successfully",
-		zap.String("lockId", lock.ID),
+		zap.String("lockId", lockID),
 		zap.String("orderId", req.OrderID),
 		zap.String("productId", req.ProductID),
+		zap.String("warehouseId", req.WarehouseID),
 		zap.Int("quantity", req.Quantity),
 	)
 
-	return lock.ID, nil
+	return lockID, nil
 }
 
 func (s *InventoryService) UnlockInventory(lockID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	ctx := context.Background()
 
-	var lock models.InventoryLock
-	if err := s.db.First(&lock, "id = ? AND status = ?", lockID, models.LockStatusLocked).Error; err != nil {
+	var inventoryLock models.InventoryLock
+	if err := s.db.First(&inventoryLock, "id = ? AND status = ?", lockID, models.LockStatusLocked).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("active lock not found")
+			return ErrActiveLockNotFound
 		}
 		return err
 	}
 
-	var inventory models.Inventory
-	if err := s.db.First(&inventory, "product_id = ? AND warehouse_id = ?", lock.ProductID, lock.WarehouseID).Error; err != nil {
-		return err
+	if inventoryLock.ExpireTime.Before(time.Now()) {
+		s.logger.Warn("Lock has expired", zap.String("lockId", lockID))
+		return ErrLockExpired
 	}
 
-	tx := s.db.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
+	lockKey := GenerateInventoryLockKey(inventoryLock.ProductID, inventoryLock.WarehouseID)
+	lockTimeout := time.Duration(s.config.Inventory.LockTimeout) * time.Second
 
-	now := time.Now()
-	if err := tx.Model(&lock).Updates(map[string]interface{}{
-		"status":      models.LockStatusReleased,
-		"released_at": &now,
-	}).Error; err != nil {
-		tx.Rollback()
-		return err
+	lock, err := s.distributedLock.TryAcquire(
+		ctx,
+		lockKey,
+		lockTimeout,
+		MaxLockRetryAttempts,
+		LockRetryDelay,
+	)
+	if err != nil {
+		s.logger.Warn("Failed to acquire distributed lock for unlock",
+			zap.String("productId", inventoryLock.ProductID),
+			zap.String("warehouseId", inventoryLock.WarehouseID),
+			zap.Error(err),
+		)
+		return errors.New("failed to acquire lock for unlock operation")
 	}
+	defer s.distributedLock.Release(ctx, lock)
 
-	result := tx.Model(&inventory).Updates(map[string]interface{}{
-		"available_quantity": gorm.Expr("available_quantity + ?", lock.Quantity),
-		"locked_quantity":    gorm.Expr("locked_quantity - ?", lock.Quantity),
-		"last_updated":       time.Now(),
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var inventory models.Inventory
+		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+			First(&inventory, "product_id = ? AND warehouse_id = ?", inventoryLock.ProductID, inventoryLock.WarehouseID).
+			Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrInventoryNotFound
+			}
+			return err
+		}
+
+		if inventory.LockedQuantity < inventoryLock.Quantity {
+			s.logger.Warn("Locked quantity is less than requested unlock quantity",
+				zap.Int("lockedQuantity", inventory.LockedQuantity),
+				zap.Int("unlockQuantity", inventoryLock.Quantity),
+			)
+		}
+
+		now := time.Now()
+		result := tx.Model(&inventoryLock).
+			Where("status = ?", models.LockStatusLocked).
+			Updates(map[string]interface{}{
+				"status":      models.LockStatusReleased,
+				"released_at": &now,
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return ErrActiveLockNotFound
+		}
+
+		result = tx.Model(&inventory).
+			Where("version = ?", inventory.Version).
+			Updates(map[string]interface{}{
+				"available_quantity": gorm.Expr("available_quantity + ?", inventoryLock.Quantity),
+				"locked_quantity":    gorm.Expr("GREATEST(locked_quantity - ?, 0)", inventoryLock.Quantity),
+				"last_updated":       time.Now(),
+				"version":            gorm.Expr("version + 1"),
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return ErrOptimisticLockFailed
+		}
+
+		if err := s.recordInventoryChange(tx, &inventory, "UNLOCK", inventoryLock.Quantity, inventoryLock.OrderID); err != nil {
+			s.logger.Error("Failed to record inventory change", zap.Error(err))
+		}
+
+		return nil
 	})
-	if result.Error != nil {
-		tx.Rollback()
-		return result.Error
-	}
 
-	if err := tx.Commit().Error; err != nil {
+	if err != nil {
+		if errors.Is(err, ErrOptimisticLockFailed) {
+			return errors.New("concurrent update conflict during unlock, please retry")
+		}
 		return err
 	}
 
 	s.logger.Info("Inventory unlocked successfully",
 		zap.String("lockId", lockID),
-		zap.String("productId", lock.ProductID),
-		zap.Int("quantity", lock.Quantity),
+		zap.String("productId", inventoryLock.ProductID),
+		zap.String("warehouseId", inventoryLock.WarehouseID),
+		zap.Int("quantity", inventoryLock.Quantity),
 	)
 
 	return nil
 }
 
 func (s *InventoryService) DeductInventory(lockID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	ctx := context.Background()
 
-	var lock models.InventoryLock
-	if err := s.db.First(&lock, "id = ? AND status = ?", lockID, models.LockStatusLocked).Error; err != nil {
+	var inventoryLock models.InventoryLock
+	if err := s.db.First(&inventoryLock, "id = ? AND status = ?", lockID, models.LockStatusLocked).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("active lock not found")
+			return ErrActiveLockNotFound
 		}
 		return err
 	}
 
-	var inventory models.Inventory
-	if err := s.db.First(&inventory, "product_id = ? AND warehouse_id = ?", lock.ProductID, lock.WarehouseID).Error; err != nil {
-		return err
+	if inventoryLock.ExpireTime.Before(time.Now()) {
+		s.logger.Warn("Lock has expired, cannot deduct", zap.String("lockId", lockID))
+		return ErrLockExpired
 	}
 
-	tx := s.db.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
+	lockKey := GenerateInventoryLockKey(inventoryLock.ProductID, inventoryLock.WarehouseID)
+	lockTimeout := time.Duration(s.config.Inventory.LockTimeout) * time.Second
 
-	now := time.Now()
-	if err := tx.Model(&lock).Updates(map[string]interface{}{
-		"status":      models.LockStatusDeducted,
-		"deducted_at": &now,
-	}).Error; err != nil {
-		tx.Rollback()
-		return err
+	lock, err := s.distributedLock.TryAcquire(
+		ctx,
+		lockKey,
+		lockTimeout,
+		MaxLockRetryAttempts,
+		LockRetryDelay,
+	)
+	if err != nil {
+		s.logger.Warn("Failed to acquire distributed lock for deduct",
+			zap.String("productId", inventoryLock.ProductID),
+			zap.String("warehouseId", inventoryLock.WarehouseID),
+			zap.Error(err),
+		)
+		return errors.New("failed to acquire lock for deduct operation")
 	}
+	defer s.distributedLock.Release(ctx, lock)
 
-	result := tx.Model(&inventory).Updates(map[string]interface{}{
-		"total_quantity": gorm.Expr("total_quantity - ?", lock.Quantity),
-		"locked_quantity": gorm.Expr("locked_quantity - ?", lock.Quantity),
-		"last_updated":    time.Now(),
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var inventory models.Inventory
+		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+			First(&inventory, "product_id = ? AND warehouse_id = ?", inventoryLock.ProductID, inventoryLock.WarehouseID).
+			Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrInventoryNotFound
+			}
+			return err
+		}
+
+		if inventory.TotalQuantity < inventoryLock.Quantity {
+			s.logger.Error("Total inventory is less than requested deduct quantity",
+				zap.Int("totalQuantity", inventory.TotalQuantity),
+				zap.Int("deductQuantity", inventoryLock.Quantity),
+			)
+			return errors.New("insufficient total inventory")
+		}
+
+		if inventory.LockedQuantity < inventoryLock.Quantity {
+			s.logger.Warn("Locked quantity is less than requested deduct quantity",
+				zap.Int("lockedQuantity", inventory.LockedQuantity),
+				zap.Int("deductQuantity", inventoryLock.Quantity),
+			)
+		}
+
+		now := time.Now()
+		result := tx.Model(&inventoryLock).
+			Where("status = ?", models.LockStatusLocked).
+			Updates(map[string]interface{}{
+				"status":      models.LockStatusDeducted,
+				"deducted_at": &now,
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return ErrActiveLockNotFound
+		}
+
+		result = tx.Model(&inventory).
+			Where("version = ?", inventory.Version).
+			Updates(map[string]interface{}{
+				"total_quantity":  gorm.Expr("GREATEST(total_quantity - ?, 0)", inventoryLock.Quantity),
+				"locked_quantity": gorm.Expr("GREATEST(locked_quantity - ?, 0)", inventoryLock.Quantity),
+				"last_updated":    time.Now(),
+				"version":         gorm.Expr("version + 1"),
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return ErrOptimisticLockFailed
+		}
+
+		if err := s.recordInventoryChange(tx, &inventory, "DEDUCT", inventoryLock.Quantity, inventoryLock.OrderID); err != nil {
+			s.logger.Error("Failed to record inventory change", zap.Error(err))
+		}
+
+		return nil
 	})
-	if result.Error != nil {
-		tx.Rollback()
-		return result.Error
-	}
 
-	if err := tx.Commit().Error; err != nil {
+	if err != nil {
+		if errors.Is(err, ErrOptimisticLockFailed) {
+			return errors.New("concurrent update conflict during deduct, please retry")
+		}
 		return err
 	}
 
 	s.logger.Info("Inventory deducted successfully",
 		zap.String("lockId", lockID),
-		zap.String("productId", lock.ProductID),
-		zap.Int("quantity", lock.Quantity),
+		zap.String("productId", inventoryLock.ProductID),
+		zap.String("warehouseId", inventoryLock.WarehouseID),
+		zap.Int("quantity", inventoryLock.Quantity),
+	)
+
+	return nil
+}
+
+func (s *InventoryService) RestoreInventory(lockID string) error {
+	ctx := context.Background()
+
+	var inventoryLock models.InventoryLock
+	if err := s.db.First(&inventoryLock, "id = ?", lockID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrInventoryNotFound
+		}
+		return err
+	}
+
+	if inventoryLock.Status != models.LockStatusDeducted {
+		return errors.New("only deducted locks can be restored")
+	}
+
+	lockKey := GenerateInventoryLockKey(inventoryLock.ProductID, inventoryLock.WarehouseID)
+	lockTimeout := time.Duration(s.config.Inventory.LockTimeout) * time.Second
+
+	lock, err := s.distributedLock.TryAcquire(
+		ctx,
+		lockKey,
+		lockTimeout,
+		MaxLockRetryAttempts,
+		LockRetryDelay,
+	)
+	if err != nil {
+		s.logger.Warn("Failed to acquire distributed lock for restore",
+			zap.String("productId", inventoryLock.ProductID),
+			zap.String("warehouseId", inventoryLock.WarehouseID),
+			zap.Error(err),
+		)
+		return errors.New("failed to acquire lock for restore operation")
+	}
+	defer s.distributedLock.Release(ctx, lock)
+
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var inventory models.Inventory
+		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+			First(&inventory, "product_id = ? AND warehouse_id = ?", inventoryLock.ProductID, inventoryLock.WarehouseID).
+			Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrInventoryNotFound
+			}
+			return err
+		}
+
+		now := time.Now()
+		result := tx.Model(&inventoryLock).
+			Updates(map[string]interface{}{
+				"status":      models.LockStatusReleased,
+				"released_at": &now,
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		result = tx.Model(&inventory).
+			Where("version = ?", inventory.Version).
+			Updates(map[string]interface{}{
+				"total_quantity":     gorm.Expr("total_quantity + ?", inventoryLock.Quantity),
+				"available_quantity": gorm.Expr("available_quantity + ?", inventoryLock.Quantity),
+				"last_updated":       time.Now(),
+				"version":            gorm.Expr("version + 1"),
+			})
+
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			return ErrOptimisticLockFailed
+		}
+
+		if err := s.recordInventoryChange(tx, &inventory, "RESTORE", inventoryLock.Quantity, inventoryLock.OrderID); err != nil {
+			s.logger.Error("Failed to record inventory change", zap.Error(err))
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return err
+	}
+
+	s.logger.Info("Inventory restored successfully",
+		zap.String("lockId", lockID),
+		zap.String("productId", inventoryLock.ProductID),
+		zap.String("warehouseId", inventoryLock.WarehouseID),
+		zap.Int("quantity", inventoryLock.Quantity),
 	)
 
 	return nil
@@ -280,7 +551,10 @@ func (s *InventoryService) GetWarehouseStats() ([]map[string]interface{}, error)
 			COALESCE(SUM(i.total_quantity), 0) as total_inventory,
 			COALESCE(SUM(i.available_quantity), 0) as available_inventory,
 			COALESCE(SUM(i.locked_quantity), 0) as locked_inventory,
-			COALESCE(SUM(i.total_quantity)::float / w.capacity, 0) as utilization_rate
+			CASE 
+				WHEN w.capacity > 0 THEN COALESCE(SUM(i.total_quantity)::float / w.capacity, 0)
+				ELSE 0 
+			END as utilization_rate
 		FROM warehouses w
 		LEFT JOIN inventories i ON w.id = i.warehouse_id
 		WHERE w.status = 'active'
@@ -323,11 +597,23 @@ func (s *InventoryService) CleanExpiredLocks() error {
 	}
 
 	for _, lock := range expiredLocks {
+		s.logger.Warn("Found expired lock, attempting to unlock",
+			zap.String("lockId", lock.ID),
+			zap.String("orderId", lock.OrderID),
+			zap.Time("expireTime", lock.ExpireTime),
+		)
+
 		if err := s.UnlockInventory(lock.ID); err != nil {
 			s.logger.Error("Failed to unlock expired lock",
 				zap.String("lockId", lock.ID),
 				zap.Error(err),
 			)
+
+			if errors.Is(err, ErrLockExpired) {
+				s.db.Model(&lock).Updates(map[string]interface{}{
+					"status": models.LockStatusExpired,
+				})
+			}
 			continue
 		}
 		s.logger.Info("Expired lock cleaned up",
@@ -337,4 +623,116 @@ func (s *InventoryService) CleanExpiredLocks() error {
 	}
 
 	return nil
+}
+
+func (s *InventoryService) recordInventoryChange(tx *gorm.DB, inventory *models.Inventory, changeType string, quantity int, orderID string) error {
+	s.logger.Info("Inventory change recorded",
+		zap.String("productId", inventory.ProductID),
+		zap.String("warehouseId", inventory.WarehouseID),
+		zap.String("changeType", changeType),
+		zap.Int("quantity", quantity),
+		zap.String("orderId", orderID),
+	)
+	return nil
+}
+
+func (s *InventoryService) GetLockStatus(lockID string) (*models.LockStatusResponse, error) {
+	var inventoryLock models.InventoryLock
+	if err := s.db.First(&inventoryLock, "id = ?", lockID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errors.New("lock not found")
+		}
+		return nil, err
+	}
+
+	return &models.LockStatusResponse{
+		LockID:   inventoryLock.ID,
+		Status:   inventoryLock.Status,
+		OrderID:  inventoryLock.OrderID,
+		Quantity: inventoryLock.Quantity,
+	}, nil
+}
+
+func (s *InventoryService) BatchLockInventory(requests []models.LockInventoryRequest, orderID string) (map[string]string, error) {
+	ctx := context.Background()
+	
+	if len(requests) == 0 {
+		return nil, errors.New("no inventory items to lock")
+	}
+
+	lockIDs := make(map[string]string)
+	
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		for i, req := range requests {
+			if req.Quantity <= 0 {
+				return fmt.Errorf("invalid quantity for item %d", i)
+			}
+
+			var inventory models.Inventory
+			if err := tx.Set("gorm:query_option", "FOR UPDATE").
+				First(&inventory, "product_id = ? AND warehouse_id = ?", req.ProductID, req.WarehouseID).
+				Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("inventory not found for product %s in warehouse %s", req.ProductID, req.WarehouseID)
+				}
+				return err
+			}
+
+			if inventory.AvailableQuantity < req.Quantity {
+				return fmt.Errorf("insufficient inventory for product %s: available %d, requested %d",
+					inventory.ProductName, inventory.AvailableQuantity, req.Quantity)
+			}
+
+			lockTimeout := time.Duration(s.config.Inventory.LockTimeout) * time.Second
+			inventoryLock := models.InventoryLock{
+				OrderID:     orderID,
+				ProductID:   req.ProductID,
+				WarehouseID: req.WarehouseID,
+				SKU:         inventory.SKU,
+				Quantity:    req.Quantity,
+				Status:      models.LockStatusLocked,
+				ExpireTime:  time.Now().Add(lockTimeout),
+			}
+
+			if err := tx.Create(&inventoryLock).Error; err != nil {
+				return err
+			}
+
+			result := tx.Model(&inventory).
+				Where("version = ?", inventory.Version).
+				Updates(map[string]interface{}{
+					"available_quantity": gorm.Expr("available_quantity - ?", req.Quantity),
+					"locked_quantity":    gorm.Expr("locked_quantity + ?", req.Quantity),
+					"last_updated":       time.Now(),
+					"version":            gorm.Expr("version + 1"),
+				})
+
+			if result.Error != nil {
+				return result.Error
+			}
+
+			if result.RowsAffected == 0 {
+				return fmt.Errorf("concurrent update conflict for product %s", inventory.ProductName)
+			}
+
+			lockIDs[req.ProductID] = inventoryLock.ID
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		s.logger.Error("Batch inventory lock failed",
+			zap.String("orderId", orderID),
+			zap.Error(err),
+		)
+		return nil, err
+	}
+
+	s.logger.Info("Batch inventory locked successfully",
+		zap.String("orderId", orderID),
+		zap.Int("itemCount", len(requests)),
+	)
+
+	return lockIDs, nil
 }

@@ -226,3 +226,86 @@ func (c *InventoryController) GetWarehouseStats(ctx *gin.Context) {
 		Data:    stats,
 	})
 }
+
+func (c *InventoryController) RestoreInventory(ctx *gin.Context) {
+	var req models.RestoreInventoryRequest
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, models.ApiResponse{
+			Success: false,
+			Error:   "Invalid request body: " + err.Error(),
+		})
+		return
+	}
+
+	if err := c.inventoryService.RestoreInventory(req.LockID); err != nil {
+		c.logger.Error("Failed to restore inventory",
+			zap.Error(err),
+			zap.String("lockId", req.LockID),
+		)
+
+		if err.Error() == "active lock not found" {
+			ctx.JSON(http.StatusNotFound, models.ApiResponse{
+				Success: false,
+				Error:   "Active lock not found",
+			})
+			return
+		}
+
+		if err.Error() == "only deducted locks can be restored" {
+			ctx.JSON(http.StatusBadRequest, models.ApiResponse{
+				Success: false,
+				Error:   "Only deducted locks can be restored",
+			})
+			return
+		}
+
+		ctx.JSON(http.StatusInternalServerError, models.ApiResponse{
+			Success: false,
+			Error:   "Failed to restore inventory: " + err.Error(),
+		})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, models.ApiResponse{
+		Success: true,
+		Message: "Inventory restored successfully",
+	})
+}
+
+func (c *InventoryController) GetLockStatus(ctx *gin.Context) {
+	lockID := ctx.Param("lockId")
+	if lockID == "" {
+		ctx.JSON(http.StatusBadRequest, models.ApiResponse{
+			Success: false,
+			Error:   "Lock ID is required",
+		})
+		return
+	}
+
+	response, err := c.inventoryService.GetLockStatus(lockID)
+	if err != nil {
+		c.logger.Error("Failed to get lock status",
+			zap.Error(err),
+			zap.String("lockId", lockID),
+		)
+
+		if err.Error() == "lock not found" {
+			ctx.JSON(http.StatusNotFound, models.ApiResponse{
+				Success: false,
+				Error:   "Lock not found",
+			})
+			return
+		}
+
+		ctx.JSON(http.StatusInternalServerError, models.ApiResponse{
+			Success: false,
+			Error:   "Failed to get lock status: " + err.Error(),
+		})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, models.ApiResponse{
+		Success: true,
+		Data:    response,
+	})
+}
