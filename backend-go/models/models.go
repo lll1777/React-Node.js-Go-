@@ -8,15 +8,16 @@ import (
 
 type Inventory struct {
 	ID                 string         `json:"id" gorm:"primaryKey;type:uuid;default:gen_random_uuid()"`
-	ProductID          string         `json:"productId" gorm:"type:uuid;not null;index"`
+	ProductID          string         `json:"productId" gorm:"type:uuid;not null;index:idx_product_warehouse,unique,priority:1"`
 	ProductName        string         `json:"productName" gorm:"type:varchar(200);not null"`
 	SKU                string         `json:"sku" gorm:"type:varchar(50);not null;index"`
-	WarehouseID        string         `json:"warehouseId" gorm:"type:uuid;not null;index"`
+	WarehouseID        string         `json:"warehouseId" gorm:"type:uuid;not null;index:idx_product_warehouse,unique,priority:2"`
 	WarehouseName      string         `json:"warehouseName" gorm:"type:varchar(100);not null"`
-	TotalQuantity      int            `json:"totalQuantity" gorm:"type:integer;not null;default:0"`
-	AvailableQuantity  int            `json:"availableQuantity" gorm:"type:integer;not null;default:0"`
-	LockedQuantity     int            `json:"lockedQuantity" gorm:"type:integer;not null;default:0"`
+	TotalQuantity      int            `json:"totalQuantity" gorm:"type:integer;not null;default:0;check:total_quantity >= 0"`
+	AvailableQuantity  int            `json:"availableQuantity" gorm:"type:integer;not null;default:0;check:available_quantity >= 0"`
+	LockedQuantity     int            `json:"lockedQuantity" gorm:"type:integer;not null;default:0;check:locked_quantity >= 0"`
 	WarningThreshold   int            `json:"warningThreshold" gorm:"type:integer;not null;default:50"`
+	Version            int64          `json:"-" gorm:"type:bigint;not null;default:0"`
 	LastUpdated        time.Time      `json:"lastUpdated" gorm:"autoUpdateTime"`
 	CreatedAt          time.Time      `json:"createdAt" gorm:"autoCreateTime"`
 	UpdatedAt          time.Time      `json:"updatedAt" gorm:"autoUpdateTime"`
@@ -190,6 +191,17 @@ type UnlockInventoryRequest struct {
 
 type DeductInventoryRequest struct {
 	LockID string `json:"lockId" binding:"required"`
+}
+
+type RestoreInventoryRequest struct {
+	LockID string `json:"lockId" binding:"required"`
+}
+
+type LockStatusResponse struct {
+	LockID   string     `json:"lockId"`
+	Status   LockStatus `json:"status"`
+	OrderID  string     `json:"orderId"`
+	Quantity int        `json:"quantity"`
 }
 
 type CreateReplenishmentPlanRequest struct {

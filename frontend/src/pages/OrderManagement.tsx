@@ -265,7 +265,7 @@ const OrderManagement: React.FC = () => {
   const getAvailableActions = (status: OrderStatus) => {
     const actions: { key: string; label: string; icon: React.ReactNode; danger?: boolean }[] = [];
     
-    if (status === 'pending_payment' || status === 'paid') {
+    if (status === 'pending_payment' || status === 'paid' || status === 'shipped') {
       actions.push({ key: 'cancel', label: '取消订单', icon: <CloseOutlined />, danger: true });
     }
     

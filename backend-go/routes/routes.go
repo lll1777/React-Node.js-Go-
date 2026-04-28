@@ -69,6 +69,8 @@ func SetupRouter(
 		api.POST("/inventories/lock", inventoryController.LockInventory)
 		api.POST("/inventories/unlock", inventoryController.UnlockInventory)
 		api.POST("/inventories/deduct", inventoryController.DeductInventory)
+		api.POST("/inventories/restore", inventoryController.RestoreInventory)
+		api.GET("/inventories/locks/:lockId", inventoryController.GetLockStatus)
 		api.GET("/inventories/warehouse-stats", inventoryController.GetWarehouseStats)
 
 		api.GET("/alerts", alertController.GetAlerts)

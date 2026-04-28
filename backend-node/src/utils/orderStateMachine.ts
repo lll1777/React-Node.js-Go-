@@ -8,7 +8,7 @@ export class OrderStateMachine {
     ['paid', ['pending_fulfillment', 'pending_refund', 'cancelled']],
     ['pending_fulfillment', ['fulfilling', 'pending_refund', 'cancelled']],
     ['fulfilling', ['shipped', 'pending_refund', 'cancelled']],
-    ['shipped', ['delivered', 'pending_refund']],
+    ['shipped', ['delivered', 'pending_refund', 'cancelled']],
     ['delivered', ['completed', 'pending_refund']],
     ['completed', ['pending_refund']],
     ['pending_refund', ['refunding', 'cancelled']],
