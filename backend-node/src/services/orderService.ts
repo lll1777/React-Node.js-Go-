@@ -1,5 +1,5 @@
 import { Repository, DataSource, Between, FindOptionsWhere } from 'typeorm';
-import { Order, OrderItemModel } from '../models/Order';
+import { Order, OrderItemModel, LogisticsTrackingModel } from '../models/Order';
 import { orderStateMachine } from '../utils/orderStateMachine';
 import type { 
   Order as OrderType, 
@@ -14,13 +14,26 @@ import { v4 as uuidv4 } from 'uuid';
 import axios from 'axios';
 import config from '../config';
 
+interface LockInventoryResponse {
+  success: boolean;
+  data?: { lockId: string };
+  error?: string;
+}
+
+interface InventoryOperationResult {
+  success: boolean;
+  error?: string;
+}
+
 export class OrderService {
   private orderRepository: Repository<Order>;
   private orderItemRepository: Repository<OrderItemModel>;
+  private trackingRepository: Repository<LogisticsTrackingModel>;
 
   constructor(private dataSource: DataSource) {
     this.orderRepository = dataSource.getRepository(Order);
     this.orderItemRepository = dataSource.getRepository(OrderItemModel);
+    this.trackingRepository = dataSource.getRepository(LogisticsTrackingModel);
   }
 
   private generateOrderNo(): string {
@@ -29,32 +42,112 @@ export class OrderService {
     return `ORD${timestamp}-${random}`;
   }
 
+  private async lockInventory(
+    productId: string,
+    warehouseId: string,
+    quantity: number,
+    orderId: string
+  ): Promise<string | null> {
+    try {
+      const response = await axios.post<LockInventoryResponse>(
+        `${config.goService.url}/go-api/inventories/lock`,
+        {
+          orderId,
+          productId,
+          warehouseId,
+          quantity,
+        },
+        { timeout: 10000 }
+      );
+
+      if (response.data.success && response.data.data?.lockId) {
+        return response.data.data.lockId;
+      }
+
+      console.error('库存锁定失败:', response.data.error);
+      return null;
+    } catch (error: any) {
+      console.error('库存锁定请求失败:', error?.message);
+      return null;
+    }
+  }
+
+  private async unlockInventory(lockId: string): Promise<boolean> {
+    try {
+      const response = await axios.post<InventoryOperationResult>(
+        `${config.goService.url}/go-api/inventories/unlock`,
+        { lockId },
+        { timeout: 10000 }
+      );
+
+      return response.data.success;
+    } catch (error: any) {
+      console.error('库存解锁请求失败:', error?.message);
+      return false;
+    }
+  }
+
+  private async deductInventory(lockId: string): Promise<boolean> {
+    try {
+      const response = await axios.post<InventoryOperationResult>(
+        `${config.goService.url}/go-api/inventories/deduct`,
+        { lockId },
+        { timeout: 10000 }
+      );
+
+      return response.data.success;
+    } catch (error: any) {
+      console.error('库存扣减请求失败:', error?.message);
+      return false;
+    }
+  }
+
+  private async restoreInventory(lockId: string): Promise<boolean> {
+    try {
+      const response = await axios.post<InventoryOperationResult>(
+        `${config.goService.url}/go-api/inventories/restore`,
+        { lockId },
+        { timeout: 10000 }
+      );
+
+      return response.data.success;
+    } catch (error: any) {
+      console.error('库存恢复请求失败:', error?.message);
+      return false;
+    }
+  }
+
   async createOrder(request: CreateOrderRequest): Promise<OrderType> {
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
+    const orderId = uuidv4();
+    const lockedItems: { lockId: string; productId: string }[] = [];
+
     try {
       const orderNo = this.generateOrderNo();
       
       for (const item of request.items) {
-        const lockResponse = await axios.post(
-          `${config.goService.url}/inventories/lock`,
-          {
-            orderId: uuidv4(),
-            productId: item.productId,
-            warehouseId: item.warehouseId,
-            quantity: item.quantity,
-          }
+        const lockId = await this.lockInventory(
+          item.productId,
+          item.warehouseId,
+          item.quantity,
+          orderId
         );
 
-        if (!lockResponse.data.success) {
-          throw new Error(`库存锁定失败: ${lockResponse.data.error}`);
+        if (!lockId) {
+          for (const lockedItem of lockedItems) {
+            await this.unlockInventory(lockedItem.lockId);
+          }
+          throw new Error(`库存锁定失败: 商品 ${item.productName} 库存不足或系统繁忙`);
         }
+
+        lockedItems.push({ lockId, productId: item.productId });
       }
 
       const order = new Order();
-      order.id = uuidv4();
+      order.id = orderId;
       order.orderNo = orderNo;
       order.customerId = request.customerId;
       order.customerName = request.customerName;
@@ -62,7 +155,7 @@ export class OrderService {
       order.shippingAddress = request.shippingAddress;
       order.transitionHistory = [];
 
-      const items = request.items.map((item) => {
+      const items = request.items.map((item, index) => {
         const orderItem = new OrderItemModel();
         orderItem.id = uuidv4();
         orderItem.orderId = order.id;
@@ -73,6 +166,7 @@ export class OrderService {
         orderItem.unitPrice = item.unitPrice;
         orderItem.totalPrice = item.quantity * item.unitPrice;
         orderItem.warehouseId = item.warehouseId;
+        orderItem.lockId = lockedItems[index]?.lockId;
         orderItem.createdAt = new Date();
         orderItem.updatedAt = new Date();
         return orderItem;
@@ -97,6 +191,11 @@ export class OrderService {
       return this.toOrderType(order, items);
     } catch (error) {
       await queryRunner.rollbackTransaction();
+
+      for (const lockedItem of lockedItems) {
+        await this.unlockInventory(lockedItem.lockId);
+      }
+
       throw error;
     } finally {
       await queryRunner.release();
@@ -213,6 +312,10 @@ export class OrderService {
       await this.handlePaymentSuccess(order);
     }
 
+    if (targetStatus === 'pending_fulfillment' || targetStatus === 'fulfilling') {
+      await this.ensureInventoryLocked(order);
+    }
+
     if (targetStatus === 'shipped') {
       await this.handleShipping(order);
     }
@@ -228,6 +331,90 @@ export class OrderService {
     await this.orderRepository.save(order);
 
     return this.toOrderType(order, order.items);
+  }
+
+  private async handlePaymentSuccess(order: Order): Promise<void> {
+    console.log('订单支付成功，库存已在订单创建时锁定:', order.id);
+  }
+
+  private async ensureInventoryLocked(order: Order): Promise<void> {
+    for (const item of order.items) {
+      if (!item.lockId) {
+        const lockId = await this.lockInventory(
+          item.productId,
+          item.warehouseId,
+          item.quantity,
+          order.id
+        );
+
+        if (!lockId) {
+          throw new Error(`库存锁定失败: 商品 ${item.productName} 库存不足`);
+        }
+
+        item.lockId = lockId;
+        await this.orderItemRepository.save(item);
+      }
+    }
+  }
+
+  private async handleShipping(order: Order): Promise<void> {
+    for (const item of order.items) {
+      if (!item.lockId) {
+        throw new Error(`商品 ${item.productName} 未锁定库存，无法发货`);
+      }
+
+      const success = await this.deductInventory(item.lockId);
+      
+      if (!success) {
+        throw new Error(`库存扣减失败: 商品 ${item.productName}`);
+      }
+    }
+  }
+
+  private async handleCancellation(order: Order): Promise<void> {
+    console.log('处理订单取消:', order.id, '当前状态:', order.status);
+
+    for (const item of order.items) {
+      if (!item.lockId) {
+        console.log('商品未锁定库存，跳过:', item.productName);
+        continue;
+      }
+
+      const lock = await this.getLockStatus(item.lockId);
+      
+      if (lock === 'locked') {
+        const success = await this.unlockInventory(item.lockId);
+        if (!success) {
+          console.error('库存解锁失败:', item.productName);
+        } else {
+          console.log('库存已解锁:', item.productName, 'lockId:', item.lockId);
+        }
+      } else if (lock === 'deducted') {
+        const success = await this.restoreInventory(item.lockId);
+        if (!success) {
+          console.error('库存恢复失败:', item.productName);
+        } else {
+          console.log('库存已恢复:', item.productName, 'lockId:', item.lockId);
+        }
+      }
+    }
+  }
+
+  private async getLockStatus(lockId: string): Promise<'locked' | 'deducted' | 'released' | 'unknown'> {
+    try {
+      const response = await axios.get(
+        `${config.goService.url}/go-api/inventories/locks/${lockId}`,
+        { timeout: 5000 }
+      );
+      
+      if (response.data.success && response.data.data) {
+        return response.data.data.status;
+      }
+    } catch (error: any) {
+      console.error('获取锁状态失败:', error?.message);
+    }
+    
+    return 'unknown';
   }
 
   async applyRefund(
@@ -317,13 +504,14 @@ export class OrderService {
         );
 
         for (const item of order.items) {
-          try {
-            await axios.post(
-              `${config.goService.url}/inventories/unlock`,
-              { orderId: order.id }
-            );
-          } catch (e) {
-            console.error('库存解锁失败:', e);
+          if (item.lockId) {
+            const lockStatus = await this.getLockStatus(item.lockId);
+            
+            if (lockStatus === 'locked') {
+              await this.unlockInventory(item.lockId);
+            } else if (lockStatus === 'deducted') {
+              await this.restoreInventory(item.lockId);
+            }
           }
         }
       }
@@ -340,6 +528,19 @@ export class OrderService {
 
     if (!order) {
       throw new Error('订单不存在');
+    }
+
+    const canCancel = orderStateMachine.canTransition(order.status, 'cancelled');
+    if (!canCancel) {
+      throw new Error(`当前订单状态 ${order.status} 无法取消`);
+    }
+
+    const tracking = await this.trackingRepository.findOne({
+      where: { orderId },
+    });
+
+    if (tracking && tracking.status !== 'pending') {
+      throw new Error('订单已发货，无法直接取消，请申请退款');
     }
 
     const result = orderStateMachine.validateAndTransition(
@@ -363,56 +564,6 @@ export class OrderService {
     await this.orderRepository.save(order);
 
     return this.toOrderType(order, order.items);
-  }
-
-  private async handlePaymentSuccess(order: Order): Promise<void> {
-    for (const item of order.items) {
-      try {
-        await axios.post(
-          `${config.goService.url}/inventories/lock`,
-          {
-            orderId: order.id,
-            productId: item.productId,
-            warehouseId: item.warehouseId,
-            quantity: item.quantity,
-          }
-        );
-      } catch (error) {
-        console.error('库存锁定失败:', error);
-        throw new Error('库存锁定失败，请重试');
-      }
-    }
-  }
-
-  private async handleShipping(order: Order): Promise<void> {
-    for (const item of order.items) {
-      try {
-        if (item.lockId) {
-          await axios.post(
-            `${config.goService.url}/inventories/deduct`,
-            { lockId: item.lockId }
-          );
-        }
-      } catch (error) {
-        console.error('库存扣减失败:', error);
-        throw new Error('库存扣减失败，请重试');
-      }
-    }
-  }
-
-  private async handleCancellation(order: Order): Promise<void> {
-    for (const item of order.items) {
-      try {
-        if (item.lockId) {
-          await axios.post(
-            `${config.goService.url}/inventories/unlock`,
-            { lockId: item.lockId }
-          );
-        }
-      } catch (error) {
-        console.error('库存解锁失败:', error);
-      }
-    }
   }
 
   private toOrderType(order: Order, items: OrderItemModel[]): OrderType {

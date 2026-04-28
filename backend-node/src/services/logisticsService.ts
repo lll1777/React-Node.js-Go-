@@ -1,9 +1,11 @@
 import { Repository, DataSource } from 'typeorm';
-import { LogisticsTrackingModel, LogisticsEventModel, Order } from '../models/Order';
+import { LogisticsTrackingModel, LogisticsEventModel, Order, OrderItemModel } from '../models/Order';
+import { orderStateMachine } from '../utils/orderStateMachine';
 import type { 
   LogisticsTracking, 
   LogisticsEvent, 
   LogisticsStatus,
+  OrderStatus,
   CreateShipmentRequest,
   UpdateLogisticsRequest,
   PageData,
@@ -23,6 +25,21 @@ export class LogisticsService {
     this.orderRepository = dataSource.getRepository(Order);
   }
 
+  private async deductInventory(lockId: string): Promise<boolean> {
+    try {
+      const response = await axios.post(
+        `${config.goService.url}/go-api/inventories/deduct`,
+        { lockId },
+        { timeout: 10000 }
+      );
+
+      return response.data.success;
+    } catch (error: any) {
+      console.error('库存扣减请求失败:', error?.message);
+      return false;
+    }
+  }
+
   async createShipment(request: CreateShipmentRequest): Promise<LogisticsTracking> {
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
@@ -31,6 +48,7 @@ export class LogisticsService {
     try {
       const order = await this.orderRepository.findOne({
         where: { id: request.orderId },
+        relations: ['items'],
       });
 
       if (!order) {
@@ -43,6 +61,33 @@ export class LogisticsService {
 
       if (existingTracking) {
         throw new Error('该订单已创建物流信息');
+      }
+
+      const currentStatus = order.status as OrderStatus;
+      const targetStatus: OrderStatus = 'shipped';
+
+      const transitionResult = orderStateMachine.validateAndTransition(
+        order.id,
+        currentStatus,
+        targetStatus,
+        '订单发货',
+        'system'
+      );
+
+      if (!transitionResult.success) {
+        throw new Error(transitionResult.error);
+      }
+
+      for (const item of order.items) {
+        if (!item.lockId) {
+          throw new Error(`商品 ${item.productName} 未锁定库存，无法发货`);
+        }
+
+        const success = await this.deductInventory(item.lockId);
+        
+        if (!success) {
+          throw new Error(`库存扣减失败: 商品 ${item.productName}`);
+        }
       }
 
       const tracking = new LogisticsTrackingModel();
@@ -70,6 +115,7 @@ export class LogisticsService {
       order.logisticsCompany = request.logisticsCompany;
       order.status = 'shipped';
       order.updatedAt = new Date();
+      order.transitionHistory = orderStateMachine.getTransitionHistory(order.id);
 
       await queryRunner.manager.save(order);
 
@@ -211,15 +257,33 @@ export class LogisticsService {
     return statusMap[eventType] || null;
   }
 
-  private async updateOrderStatus(orderId: string, status: string): Promise<void> {
+  private async updateOrderStatus(orderId: string, newStatus: string): Promise<void> {
     const order = await this.orderRepository.findOne({
       where: { id: orderId },
     });
 
-    if (order) {
-      order.status = status as any;
+    if (!order) {
+      return;
+    }
+
+    const currentStatus = order.status as OrderStatus;
+    const targetStatus = newStatus as OrderStatus;
+
+    const transitionResult = orderStateMachine.validateAndTransition(
+      orderId,
+      currentStatus,
+      targetStatus,
+      '物流状态更新',
+      'system'
+    );
+
+    if (transitionResult.success) {
+      order.status = targetStatus;
       order.updatedAt = new Date();
+      order.transitionHistory = orderStateMachine.getTransitionHistory(orderId);
       await this.orderRepository.save(order);
+    } else {
+      console.error(`订单状态转换失败: ${transitionResult.error}`);
     }
   }
 
