@@ -1,0 +1,39 @@
+server:
+  port: 8080
+  mode: development
+
+database:
+  host: localhost
+  port: 5432
+  username: postgres
+  password: your_password
+  dbname: ecommerce_db
+  sslmode: disable
+  max_open_conns: 100
+  max_idle_conns: 10
+
+redis:
+  host: localhost
+  port: 6379
+  password: ""
+  db: 0
+  pool_size: 100
+
+log:
+  level: info
+  format: json
+
+inventory:
+  lock_timeout: 300
+  warning_threshold_default: 50
+  overstock_threshold: 500
+
+replenishment:
+  safety_stock_days: 7
+  lead_time_days: 3
+  sales_history_days: 30
+
+alert:
+  check_interval: 300
+  low_stock_percentage: 0.2
+  over_stock_percentage: 2.0
